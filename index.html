@@ -221,7 +221,6 @@
     </style>
 </head>
 <body>
-    
 
     <div class="input-row">
         <textarea id="numInput" readonly placeholder="点击下方数字输入"></textarea>
@@ -265,29 +264,40 @@
     <div class="footer-space"></div>
 
     <script>
-        let audioContext = null;
+        // ====== 配置 ======
+        const DIGITS = ['0','1','2','3','4','5','6','7','8']; // 你的音频不含 9
+        const PAUSE_TOKEN_DURATION = 1.0;   // 停顿符 · 的时长（秒）
+        const LOOP_PAUSE = 2.2;             // 每轮循环之间的间隔（秒）
+        const SCHEDULE_AHEAD = 10;          // 每次预排多少秒的音频
+        const REFILL_THRESHOLD = 5;         // 剩余排程低于多少秒时补排
+
+        // ====== 状态 ======
+        let audioContext = null;        // 常驻，不随停止关闭
         let isPlaying = false;
-        let currentIndex = 0;
         let tokens = [];
-        let timerId = null;
-        let audioBuffers = {};  // 🔥 存放已解码的音频
+        let audioBuffers = {};          // 同一会话内复用；刷新页面自然清空
+        let scheduledSources = [];
+        let scheduleEndTime = 0;
+        let loopAnchorTime = 0;
+        let currentTokenIndex = -1;
+        let refillTimer = null;
+        let rafId = null;
 
         const inputEl = document.getElementById('numInput');
 
+        // ====== 输入相关 ======
         function appendChar(ch) {
             if (isPlaying) stopPlay(true);
             inputEl.value += ch;
             inputEl.blur();
             if (navigator.vibrate) navigator.vibrate(10);
         }
-
         function deleteLast() {
             if (isPlaying) stopPlay(true);
             inputEl.value = inputEl.value.slice(0, -1);
             inputEl.blur();
             if (navigator.vibrate) navigator.vibrate(10);
         }
-
         function clearInput() {
             if (isPlaying) stopPlay(true);
             inputEl.value = '';
@@ -312,161 +322,213 @@
         }
 
         function getPauseTime() {
-            return parseInt(document.getElementById('pauseSlider').value);
+            return parseInt(document.getElementById('pauseSlider').value) / 1000;
         }
 
-        // 🔥 预加载所有音频到内存
-        async function preloadAllAudio() {
-            const digits = ['0','1','2','3','4','5','6','7','8'];
+        // ====== 预加载：仅当 buffer 不存在时才 fetch + decode ======
+        async function preloadAllAudio(ctx) {
+            const missing = DIGITS.filter(d => !audioBuffers[d]);
+            if (missing.length === 0) return; // 已全部缓存，直接返回
             document.getElementById('status').textContent = '⏳ 正在加载音频...';
-            for (const d of digits) {
+            for (const d of missing) {
                 const url = getAudioUrl(d);
                 try {
                     const response = await fetch(url);
                     const arrayBuffer = await response.arrayBuffer();
-                    audioBuffers[d] = await audioContext.decodeAudioData(arrayBuffer);
+                    audioBuffers[d] = await ctx.decodeAudioData(arrayBuffer);
                 } catch (e) {
                     console.error(`加载 ${d} 失败:`, e);
                 }
             }
         }
 
+        // ====== AudioContext 管理：常驻复用 ======
+        async function ensureAudioContext() {
+            if (!audioContext || audioContext.state === 'closed') {
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                audioContext.onstatechange = () => {
+                    if (isPlaying && audioContext && audioContext.state === 'suspended') {
+                        audioContext.resume().catch(() => {});
+                    }
+                };
+                if (navigator.audioSession) {
+                    navigator.audioSession.type = 'playback';
+                }
+            }
+            if (audioContext.state === 'suspended') {
+                await audioContext.resume();
+            }
+            return audioContext;
+        }
+
+        // ====== 播放 ======
         async function playNumbers() {
             const raw = inputEl.value.trim();
             if (!raw) {
                 alert('请先输入数字');
                 return;
             }
-
             tokens = parseInput(raw);
             if (tokens.length === 0) {
                 alert('只支持数字 0-9 和停顿符 ·');
                 return;
             }
 
-            stopPlay(true);
+            // 先停掉正在播的，但保留 audioContext 与 audioBuffers
+            await stopPlay(true);
 
             try {
-                audioContext = new (window.AudioContext || window.webkitAudioContext)();
-                
-                // 🔥 让 iOS 音频走媒体通道，不受静音开关影响
-                if (navigator.audioSession) {
-                    navigator.audioSession.type = 'playback';
-                }
-                
-                if (audioContext.state === 'suspended') {
-                    await audioContext.resume();
-                }
+                await ensureAudioContext();
             } catch (e) {
                 alert('无法启动音频，请点击播放按钮');
                 return;
             }
 
-            // 🔥 先预加载所有音频
-            await preloadAllAudio();
+            await preloadAllAudio(audioContext);
+            if (audioContext.state === 'suspended') {
+                await audioContext.resume().catch(() => {});
+            }
 
             isPlaying = true;
-            currentIndex = 0;
-            updateStatus(currentIndex);
-            playNext();
+            scheduledSources = [];
+            loopAnchorTime = audioContext.currentTime + 0.1;
+            scheduleEndTime = loopAnchorTime;
+            currentTokenIndex = 0;
+
+            fillSchedule();
+            startProgressLoop();
+            scheduleRefill();
+            updateStatus(0);
         }
 
-        function stopPlay(silent = false) {
+        // 把音频排到时间轴上
+        function fillSchedule() {
+            if (!isPlaying || !audioContext) return;
+            const ctx = audioContext;
+            const pauseSec = getPauseTime();
+            const target = ctx.currentTime + SCHEDULE_AHEAD;
+
+            while (scheduleEndTime < target) {
+                for (const token of tokens) {
+                    if (token.type === 'pause') {
+                        scheduleEndTime += PAUSE_TOKEN_DURATION;
+                        continue;
+                    }
+                    const buf = audioBuffers[token.value];
+                    if (!buf) continue;
+                    const src = ctx.createBufferSource();
+                    src.buffer = buf;
+                    src.connect(ctx.destination);
+                    src.start(scheduleEndTime);
+                    scheduledSources.push(src);
+                    scheduleEndTime += buf.duration + pauseSec;
+                }
+                scheduleEndTime += LOOP_PAUSE;
+            }
+
+            // 清理已结束的 source 引用
+            const now = ctx.currentTime;
+            scheduledSources = scheduledSources.filter(s => {
+                try {
+                    return s.buffer && (s._startTime || 0) + s.buffer.duration > now;
+                } catch (e) { return false; }
+            });
+        }
+
+        function scheduleRefill() {
+            if (refillTimer) {
+                clearTimeout(refillTimer);
+                refillTimer = null;
+            }
+            if (!isPlaying) return;
+            refillTimer = setTimeout(() => {
+                refillTimer = null;
+                if (!isPlaying || !audioContext) return;
+                try {
+                    if (scheduleEndTime - audioContext.currentTime < REFILL_THRESHOLD) {
+                        fillSchedule();
+                    }
+                } catch (e) {
+                    console.error(e);
+                }
+                scheduleRefill();
+            }, 1000);
+        }
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && isPlaying && audioContext) {
+                if (audioContext.state === 'suspended') {
+                    audioContext.resume().catch(() => {});
+                }
+                fillSchedule();
+            }
+        });
+
+        // ====== 停止：只停 source 与定时器，不关闭 audioContext ======
+        async function stopPlay(silent = false) {
             isPlaying = false;
-            if (timerId) {
-                clearTimeout(timerId);
-                timerId = null;
+
+            if (refillTimer) {
+                clearTimeout(refillTimer);
+                refillTimer = null;
             }
-            if (audioContext) {
-                audioContext.close().then(() => {
-                    audioContext = null;
-                }).catch(() => {});
+            if (rafId) {
+                cancelAnimationFrame(rafId);
+                rafId = null;
             }
+
+            for (const src of scheduledSources) {
+                try { src.stop(); } catch (e) {}
+            }
+            scheduledSources = [];
+            scheduleEndTime = 0;
+
             if (!silent) {
                 document.getElementById('status').textContent = '⏹️ 已停止';
             }
         }
 
-        async function playNext() {
-            if (!isPlaying || !audioContext) {
-                document.getElementById('status').textContent = '⏹️ 已停止';
-                return;
-            }
-
-            if (currentIndex >= tokens.length) {
-                currentIndex = 0;
-                updateStatus(currentIndex);
-                // 循环间隔：单独设置，单位毫秒
-                const LOOP_PAUSE = 2200; // 3秒，你可以改成任意值
-                if (timerId) clearTimeout(timerId);
-                timerId = setTimeout(() => {
-                    timerId = null;
-                    if (!isPlaying || !audioContext) return;
-                    playNext();
-                }, LOOP_PAUSE);
-                return;
-            }
-
-            const token = tokens[currentIndex];
-
-            if (token.type === 'pause') {
-                const PAUSE_DURATION = 1000;
-                document.getElementById('status').textContent = `⏸️ 停顿中... (1s)  ${currentIndex + 1}/${tokens.length}`;
-                if (timerId) clearTimeout(timerId);
-                timerId = setTimeout(() => {
-                    timerId = null;
-                    if (!isPlaying || !audioContext) return;
-                    currentIndex++;
-                    updateStatus(currentIndex);
-                    playNext();
-                }, PAUSE_DURATION);
-                return;
-            }
-
-            const digit = token.value;
-            const audioBuffer = audioBuffers[digit];
-            if (!audioBuffer) {
-                console.error('音频未加载:', digit);
-                currentIndex++;
-                scheduleNext();
-                return;
-            }
-
-            const source = audioContext.createBufferSource();
-            source.buffer = audioBuffer;
-            source.connect(audioContext.destination);
-
-            source.onended = () => {
+        // ====== 进度显示 ======
+        function startProgressLoop() {
+            if (rafId) cancelAnimationFrame(rafId);
+            const tick = () => {
                 if (!isPlaying || !audioContext) return;
-                currentIndex++;
-                updateStatus(currentIndex);
-                scheduleNext();
+                rafId = requestAnimationFrame(tick);
+                if (document.visibilityState !== 'visible') return;
+                const elapsed = audioContext.currentTime - loopAnchorTime;
+                if (elapsed < 0) return;
+                let roundDur = LOOP_PAUSE;
+                const pauseSec = getPauseTime();
+                for (const t of tokens) {
+                    if (t.type === 'pause') roundDur += PAUSE_TOKEN_DURATION;
+                    else {
+                        const b = audioBuffers[t.value];
+                        roundDur += (b ? b.duration : 0) + pauseSec;
+                    }
+                }
+                if (roundDur <= 0) return;
+                const posInRound = elapsed % roundDur;
+                let acc = 0, idx = 0;
+                for (let i = 0; i < tokens.length; i++) {
+                    const t = tokens[i];
+                    const d = t.type === 'pause'
+                        ? PAUSE_TOKEN_DURATION
+                        : ((audioBuffers[t.value]?.duration || 0) + pauseSec);
+                    if (posInRound < acc + d) { idx = i; break; }
+                    acc += d;
+                    idx = i + 1;
+                }
+                currentTokenIndex = Math.min(idx, tokens.length - 1);
+                updateStatus(currentTokenIndex);
             };
-
-            source.start();
-        }
-
-        function scheduleNext() {
-            if (timerId) {
-                clearTimeout(timerId);
-                timerId = null;
-            }
-            if (!isPlaying || !audioContext) {
-                document.getElementById('status').textContent = '⏹️ 已停止';
-                return;
-            }
-            const pause = getPauseTime();
-            timerId = setTimeout(() => {
-                timerId = null;
-                playNext();
-            }, pause);
+            rafId = requestAnimationFrame(tick);
         }
 
         function updateStatus(index) {
-            const pause = getPauseTime();
+            const pause = Math.round(getPauseTime() * 1000);
             const total = tokens.length;
             let tokenInfo = '';
-            if (index < tokens.length) {
+            if (index >= 0 && index < tokens.length) {
                 const t = tokens[index];
                 tokenInfo = t.type === 'pause' ? '⏸️停顿' : `${t.value}`;
             }
@@ -474,13 +536,13 @@
                 `🔁 [${Math.min(index + 1, total)}/${total}] ${tokenInfo} (间隔 ${pause}ms)`;
         }
 
+        // ====== 间隔控制 ======
         document.getElementById('pauseSlider').addEventListener('input', function() {
             const val = this.value;
             document.getElementById('pauseDisplay').textContent = val + 'ms';
             document.querySelectorAll('.preset-btn').forEach(btn => {
                 btn.classList.toggle('active', parseInt(btn.dataset.pause) === parseInt(val));
             });
-            if (isPlaying) updateStatus(currentIndex);
         });
 
         document.querySelectorAll('.preset-btn').forEach(btn => {
@@ -490,7 +552,6 @@
                 document.getElementById('pauseDisplay').textContent = val + 'ms';
                 document.querySelectorAll('.preset-btn').forEach(b => b.classList.remove('active'));
                 this.classList.add('active');
-                if (isPlaying) updateStatus(currentIndex);
             });
         });
     </script>
